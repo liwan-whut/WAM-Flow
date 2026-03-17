@@ -6,6 +6,19 @@ __pycache__/
 # C extensions
 *.so
 
+# 忽略所有权重文件
+*.pth
+*.bin
+*.onnx
+*.ckpt
+*.weights
+*.h5
+
+# 忽略特定文件夹
+checkpoints/
+models/weights/
+fudoki_weights/
+
 # Distribution / packaging
 .Python
 build/

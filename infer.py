@@ -1,6 +1,7 @@
 # LINT_ME
 import os
 import argparse
+import re
 
 import numpy as np
 from PIL import Image
@@ -89,58 +90,73 @@ def extract_number_pairs(input_str, k=None):
         errors.append("Input is not a valid string")
         return pairs, errors
 
-    # Split the string
-    elements = input_str.split(',')
-
-    # Process each element and attempt to convert to float
-    numbers = []
-    for index, elem in enumerate(elements):
-        # Remove possible whitespace characters
-        elem_clean = elem.strip()
-        if not elem_clean:
-            errors.append(f"Empty value at position {index}")
-            continue
-
-        try:
-            num = float(elem_clean)
-            numbers.append(num)
-        except ValueError:
-            errors.append(f"Value '{elem_clean}' at position {index} \
-                            cannot be converted to a number")
-
-    # Calculate maximum possible pairs
-    max_possible = len(numbers) // 2
-
-    # Determine number of pairs to extract
-    if k is None:
-        # Extract all possible pairs
-        num_to_extract = max_possible
-    else:
-        # Ensure k is a positive integer
+    # Validate k
+    if k is not None:
         try:
             k = int(k)
             if k <= 0:
                 errors.append(f"k value {k} must be a positive integer")
                 return pairs, errors
-            num_to_extract = min(k, max_possible)
         except (ValueError, TypeError):
             errors.append(f"k value {k} is not a valid integer")
             return pairs, errors
 
-    # Extract number pairs
-    for i in range(num_to_extract):
-        x = numbers[2*i]
-        y = numbers[2*i + 1]
-        pairs.append((x, y))
+    def build_pairs(numbers):
+        max_possible = len(numbers) // 2
+        num_to_extract = max_possible if k is None else min(k, max_possible)
+        extracted = [(numbers[2*i], numbers[2*i + 1]) for i in range(num_to_extract)]
+        return extracted, max_possible
 
-    # Check for unpaired numbers
-    if len(numbers) % 2 != 0:
-        errors.append(f"There are {len(numbers) % 2} unpaired number(s)")
+    # 优先解析 Assistant 末段，避免把 prompt 里的数字当作轨迹
+    candidate_texts = []
+    if "Assistant:" in input_str:
+        candidate_texts.append(input_str.rsplit("Assistant:", 1)[-1])
+    candidate_texts.append(input_str)
 
-    # Check if requested k value was achieved
-    if k is not None and num_to_extract < k:
-        errors.append(f"Only {num_to_extract} valid number pairs can be extracted, \
-                        less than the requested {k}")
+    # 1) 严格逗号解析（兼容括号）
+    for text in candidate_texts:
+        numbers = []
+        for elem in text.split(','):
+            elem_clean = elem.strip().strip("()[]{}")
+            if not elem_clean:
+                continue
+            try:
+                numbers.append(float(elem_clean))
+            except ValueError:
+                continue
+
+        strict_pairs, _ = build_pairs(numbers)
+        if k is None and strict_pairs:
+            return strict_pairs, []
+        if k is not None and len(strict_pairs) == k:
+            return strict_pairs, []
+        if len(strict_pairs) > len(pairs):
+            pairs = strict_pairs
+
+    # 2) 正则兜底解析（兼容 tokenizer 噪声字符，例如 Ġ）
+    number_pattern = re.compile(r"[-+]?(?:\d+\.\d+|\d+)")
+    for text in candidate_texts:
+        normalized_text = text.replace("Ġ", " ")
+        numbers = [float(match.group(0)) for match in number_pattern.finditer(normalized_text)]
+        if not numbers:
+            continue
+
+        if k is not None and len(numbers) >= 2 * k:
+            # 一般轨迹在回答尾部，优先截取最后 k 对
+            numbers = numbers[-2 * k:]
+
+        regex_pairs, _ = build_pairs(numbers)
+        if k is None and regex_pairs:
+            return regex_pairs, []
+        if k is not None and len(regex_pairs) == k:
+            return regex_pairs, []
+        if len(regex_pairs) > len(pairs):
+            pairs = regex_pairs
+
+    if k is not None and len(pairs) < k:
+        errors.append(f"Only {len(pairs)} valid number pairs can be extracted, less than the requested {k}")
+    if not pairs:
+        errors.append("No parseable numeric waypoint pairs found in model output")
 
     return pairs, errors
 
