@@ -243,24 +243,12 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
     def _convert_to_full_attention(self):
         """Convert all causal attention layers to full attention using BlockDiagonalMask"""
         import types
-        import inspect
         import xformers
         import xformers.ops.fmha as fmha
         from transformers.models.llama.modeling_llama import repeat_kv, apply_rotary_pos_emb
         from transformers.cache_utils import Cache
         import torch.nn.functional as F
         from typing import Optional, Tuple
-
-        sample_attn = None
-        if len(self.language_model.model.layers) > 0 and hasattr(self.language_model.model.layers[0], "self_attn"):
-            sample_attn = self.language_model.model.layers[0].self_attn
-        if sample_attn is None:
-            return
-
-        forward_signature = inspect.signature(sample_attn.forward)
-        if "position_embeddings" in forward_signature.parameters:
-            print("⚠️ 检测到新版本 transformers LlamaAttention API，跳过 legacy 全注意力 monkey patch，使用官方 attention 实现。")
-            return
         
         for layer_idx, layer in enumerate(self.language_model.model.layers):
             if hasattr(layer, 'self_attn'):
@@ -273,25 +261,18 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
                     output_attentions: bool = False,
                     use_cache: bool = False,
                     cache_position: Optional[torch.LongTensor] = None,
+                    position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
                     **kwargs,
                 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
                     bsz, q_len, _ = hidden_states.size()
-                    num_heads = getattr(self, "num_heads", getattr(self.config, "num_attention_heads", None))
-                    num_key_value_heads = getattr(
-                        self,
-                        "num_key_value_heads",
-                        getattr(self.config, "num_key_value_heads", num_heads),
-                    )
+                    num_heads = getattr(self, "num_heads", self.config.num_attention_heads)
+                    num_key_value_heads = getattr(self, "num_key_value_heads", self.config.num_key_value_heads)
                     num_key_value_groups = getattr(
                         self,
                         "num_key_value_groups",
-                        num_heads // num_key_value_heads,
+                        max(1, num_heads // max(1, num_key_value_heads)),
                     )
-                    attention_dropout = getattr(
-                        self,
-                        "attention_dropout",
-                        getattr(self.config, "attention_dropout", 0.0),
-                    )
+                    attention_dropout = getattr(self, "attention_dropout", 0.0)
 
                     query_states = self.q_proj(hidden_states)
                     key_states = self.k_proj(hidden_states)
@@ -301,7 +282,18 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
                     key_states = key_states.view(bsz, q_len, num_key_value_heads, self.head_dim).transpose(1, 2)
                     value_states = value_states.view(bsz, q_len, num_key_value_heads, self.head_dim).transpose(1, 2)
 
-                    cos, sin = self.rotary_emb(value_states, position_ids)
+                    if position_embeddings is None:
+                        position_embeddings = kwargs.get("position_embeddings", None)
+
+                    if position_embeddings is not None:
+                        cos, sin = position_embeddings
+                    elif hasattr(self, "rotary_emb"):
+                        cos, sin = self.rotary_emb(value_states, position_ids)
+                    elif hasattr(self, "rotary_fn"):
+                        cos, sin = self.rotary_fn(value_states, position_ids)
+                    else:
+                        raise AttributeError("LlamaAttention has neither rotary_emb nor rotary_fn")
+
                     query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
                     key_states = repeat_kv(key_states, num_key_value_groups)
@@ -313,9 +305,9 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
                     # attn_output = xformers.ops.memory_efficient_attention(query_states, key_states, value_states, p=self.attention_dropout, attn_bias=None)
 
                     if attention_mask is None:
-                        valid_lengths = [q_len] * bsz
+                        valid_lengths = [q_len for _ in range(bsz)]
                     else:
-                        valid_lengths = attention_mask.to(dtype=torch.long).sum(dim=-1).tolist()
+                        valid_lengths = [int(attention_mask[bs].sum().item()) for bs in range(bsz)]
 
                     attn_bias, flattened_q = fmha.BlockDiagonalMask.from_tensor_list(
                         [query_states[bs, :valid_lengths[bs]][None] for bs in range(bsz)]
@@ -330,7 +322,7 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
 
                     output = xformers.ops.memory_efficient_attention(flattened_q, flattened_k, flattened_v, p=attention_dropout, attn_bias=attn_bias)
                     output = attn_bias.split(output)
-                    attn_output = hidden_states.new_zeros((bsz, q_len, num_heads, self.head_dim))
+                    attn_output = hidden_states.clone().reshape(bsz, q_len, num_heads, self.head_dim)
                     for bs in range(bsz):
                         attn_output[bs, :valid_lengths[bs]] = output[bs]
 
@@ -349,7 +341,7 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
                         attn = attn.softmax(-1)
                         attn_weights = attn
 
-                    return attn_output, attn_weights, past_key_value
+                    return attn_output, attn_weights
                 
                 # Bind the modified forward method
                 layer.self_attn.forward = types.MethodType(full_attention_forward, layer.self_attn)
@@ -358,8 +350,10 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
             def _update_causal_mask(
                 self,
                 attention_mask: torch.Tensor,
-                *args,
-                **kwargs,
+                input_tensor: torch.Tensor,
+                cache_position: torch.Tensor,
+                past_key_values: Optional[Cache] = None,
+                output_attentions: bool = False,
             ):
                 # Simply return the original attention mask without any causal modifications
                 return attention_mask
